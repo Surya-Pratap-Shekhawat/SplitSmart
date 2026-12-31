@@ -1,7 +1,15 @@
 import type { NextRequest } from 'next/server';
+import { z } from 'zod';
 
-import { requireGroupMember, requireUser } from '../../../../../lib/api/auth';
 import {
+  assertSameOrigin,
+  requireGroupMember,
+  requireUser,
+  requireVerifiedUser,
+} from '../../../../../lib/api/auth';
+import { mapSettlementErrorToResponse } from '../../../../../lib/api/ledger';
+import {
+  SUPPORTED_CURRENCIES,
   apiError,
   apiOk,
   decodeTimelineCursor,
@@ -9,9 +17,19 @@ import {
   isSafePaiseInteger,
   isUuid,
   mapPgError,
+  parseIdempotencyKey,
+  parseRpcEnvelope,
   parseUuidParam,
+  readJsonBody,
   type TimelineCursor,
 } from '../../../../../lib/api/response';
+import {
+  MAX_AMOUNT_PAISE,
+  MAX_PERCENT_BPS,
+  SettlementError,
+  computeSplits,
+  type SplitInputItem,
+} from '../../../../../lib/settlement';
 
 interface RouteContext {
   params: Promise<{ id: string }>;
@@ -49,10 +67,58 @@ interface EnrichedSplitRow extends SplitRow {
   display_name: string;
 }
 
+type RpcSplitPayload = {
+  user_id: string;
+  amount_paise?: number;
+  percent_bps?: number;
+};
+
 const DEFAULT_PAGE_LIMIT = 25;
 const MAX_PAGE_LIMIT = 100;
+const MAX_SPLIT_ITEMS = 500;
 const DIGITS_ONLY_REGEX = /^\d+$/;
 const UNKNOWN_MEMBER_LABEL = 'Unknown Member';
+
+const uuidSchema = z
+  .string()
+  .refine((value) => isUuid(value), 'Must be a valid UUID.');
+
+const paiseAmountSchema = z
+  .number()
+  .refine(
+    (value) => isSafePaiseInteger(value) && value <= MAX_AMOUNT_PAISE,
+    `Amount must be a safe integer between 1 and ${MAX_AMOUNT_PAISE}.`
+  );
+
+const percentBpsSchema = z
+  .number()
+  .refine(
+    (value) =>
+      Number.isSafeInteger(value) && value >= 1 && value <= MAX_PERCENT_BPS,
+    `percent_bps must be an integer between 1 and ${MAX_PERCENT_BPS}.`
+  );
+
+const createExpenseSchema = z
+  .object({
+    description: z.string().trim().min(1).max(120),
+    paid_by: uuidSchema,
+    amount_paise: paiseAmountSchema,
+    currency: z.enum(SUPPORTED_CURRENCIES),
+    split_type: z.enum(['equal', 'exact', 'percent']),
+    splits: z
+      .array(
+        z
+          .object({
+            user_id: uuidSchema,
+            amount_paise: paiseAmountSchema.optional(),
+            percent_bps: percentBpsSchema.optional(),
+          })
+          .strict()
+      )
+      .min(1)
+      .max(MAX_SPLIT_ITEMS),
+  })
+  .strict();
 
 function readSingleQueryParam(
   searchParams: URLSearchParams,
@@ -63,7 +129,10 @@ function readSingleQueryParam(
     return { ok: true, value: null };
   }
   if (values.length > 1) {
-    return { ok: false, message: `Query parameter "${key}" must appear only once.` };
+    return {
+      ok: false,
+      message: `Query parameter "${key}" must appear only once.`,
+    };
   }
   return { ok: true, value: values[0] ?? null };
 }
@@ -126,7 +195,10 @@ function parseQueryParams(searchParams: URLSearchParams):
 
   let status: ExpenseStatus | null = null;
   if (rawStatusResult.value !== null) {
-    if (rawStatusResult.value !== 'active' && rawStatusResult.value !== 'reversed') {
+    if (
+      rawStatusResult.value !== 'active' &&
+      rawStatusResult.value !== 'reversed'
+    ) {
       return {
         ok: false,
         response: apiError(
@@ -153,7 +225,11 @@ function parseQueryParams(searchParams: URLSearchParams):
     if (!cursor) {
       return {
         ok: false,
-        response: apiError(400, 'VALIDATION_ERROR', 'Invalid pagination cursor.'),
+        response: apiError(
+          400,
+          'VALIDATION_ERROR',
+          'Invalid pagination cursor.'
+        ),
       };
     }
   }
@@ -191,7 +267,9 @@ function parseExpenseRow(raw: unknown): ExpenseRow | null {
     typeof description !== 'string' ||
     !isSafePaiseInteger(amountPaise) ||
     typeof currency !== 'string' ||
-    (splitType !== 'equal' && splitType !== 'exact' && splitType !== 'percent') ||
+    (splitType !== 'equal' &&
+      splitType !== 'exact' &&
+      splitType !== 'percent') ||
     (status !== 'active' && status !== 'reversed') ||
     (reversalOfId !== null && !isUuid(reversalOfId)) ||
     !isUuid(createdBy) ||
@@ -370,7 +448,9 @@ export async function GET(
   }
 
   const hasMore = allExpenses.length > query.limit;
-  const pageExpenses = hasMore ? allExpenses.slice(0, query.limit) : allExpenses;
+  const pageExpenses = hasMore
+    ? allExpenses.slice(0, query.limit)
+    : allExpenses;
   const lastExpense = pageExpenses[pageExpenses.length - 1];
   const nextCursor =
     hasMore && lastExpense
@@ -399,7 +479,11 @@ export async function GET(
     for (const rawSplit of rawSplits) {
       const split = parseSplitRow(rawSplit);
       if (!split) {
-        return apiError(500, 'INTERNAL_ERROR', 'Unexpected expense split record.');
+        return apiError(
+          500,
+          'INTERNAL_ERROR',
+          'Unexpected expense split record.'
+        );
       }
 
       const enrichedSplit: EnrichedSplitRow = {
@@ -421,7 +505,8 @@ export async function GET(
   const expenses = pageExpenses.map((expense) => ({
     ...expense,
     paid_by_name:
-      displayNameById.get(expense.paid_by.toLowerCase()) ?? UNKNOWN_MEMBER_LABEL,
+      displayNameById.get(expense.paid_by.toLowerCase()) ??
+      UNKNOWN_MEMBER_LABEL,
     created_by_name:
       displayNameById.get(expense.created_by.toLowerCase()) ??
       UNKNOWN_MEMBER_LABEL,
@@ -441,4 +526,144 @@ export async function GET(
   });
 }
 
-// POST /api/groups/[id]/expenses is intentionally added in Step 7C.
+export async function POST(
+  request: NextRequest,
+  context: RouteContext
+): Promise<Response> {
+  const csrfFailure = assertSameOrigin(request);
+  if (csrfFailure) {
+    return csrfFailure;
+  }
+
+  const { id } = await context.params;
+  const groupIdResult = parseUuidParam(id, 'group id');
+  if (!groupIdResult.ok) {
+    return groupIdResult.response;
+  }
+
+  const idempotencyResult = parseIdempotencyKey(request);
+  if (!idempotencyResult.ok) {
+    return idempotencyResult.response;
+  }
+
+  const auth = await requireVerifiedUser();
+  if (!auth.ok) {
+    return auth.response;
+  }
+
+  const groupId = groupIdResult.value;
+  const membership = await requireGroupMember(
+    auth.supabase,
+    groupId,
+    auth.userId
+  );
+  if (!membership.ok) {
+    return membership.response;
+  }
+
+  const bodyResult = await readJsonBody(request, createExpenseSchema);
+  if (!bodyResult.ok) {
+    return bodyResult.response;
+  }
+
+  const body = bodyResult.data;
+  const paidBy = body.paid_by.toLowerCase();
+
+  const splitInputs: SplitInputItem[] = body.splits.map((split) => {
+    const userId = split.user_id.toLowerCase();
+    if (split.amount_paise !== undefined && split.percent_bps !== undefined) {
+      return {
+        userId,
+        amountPaise: split.amount_paise,
+        percentBps: split.percent_bps,
+      };
+    }
+    if (split.amount_paise !== undefined) {
+      return { userId, amountPaise: split.amount_paise };
+    }
+    if (split.percent_bps !== undefined) {
+      return { userId, percentBps: split.percent_bps };
+    }
+    return { userId };
+  });
+
+  // Fast-fail preflight before taking the group lock. Postgres create_expense_atomic
+  // remains authoritative under lock_group_for_mutation and enforces totals via trigger.
+  try {
+    computeSplits({
+      amountPaise: body.amount_paise,
+      paidBy,
+      splitType: body.split_type,
+      splits: splitInputs,
+    });
+  } catch (error) {
+    if (error instanceof SettlementError) {
+      return mapSettlementErrorToResponse(error);
+    }
+    return apiError(400, 'VALIDATION_ERROR', 'Invalid split configuration.');
+  }
+
+  const rpcSplits: RpcSplitPayload[] = [];
+  for (const split of splitInputs) {
+    if (body.split_type === 'equal') {
+      rpcSplits.push({ user_id: split.userId });
+    } else if (body.split_type === 'exact') {
+      if (split.amountPaise == null) {
+        return apiError(
+          400,
+          'VALIDATION_ERROR',
+          'Exact splits require amount_paise.'
+        );
+      }
+      rpcSplits.push({
+        user_id: split.userId,
+        amount_paise: split.amountPaise,
+      });
+    } else {
+      if (split.percentBps == null) {
+        return apiError(
+          400,
+          'VALIDATION_ERROR',
+          'Percent splits require percent_bps.'
+        );
+      }
+      rpcSplits.push({
+        user_id: split.userId,
+        percent_bps: split.percentBps,
+      });
+    }
+  }
+
+  const { data, error } = await auth.supabase.rpc('create_expense_atomic', {
+    p_group_id: groupId,
+    p_idempotency_key: idempotencyResult.value,
+    p_description: body.description,
+    p_paid_by: paidBy,
+    p_amount_paise: body.amount_paise,
+    p_currency: body.currency,
+    p_split_type: body.split_type,
+    p_splits: rpcSplits,
+  });
+
+  if (error) {
+    return mapPgError(error);
+  }
+
+  const envelope = parseRpcEnvelope<{
+    expense: Record<string, unknown>;
+    splits: Record<string, unknown>[];
+  }>(data);
+  if (!envelope) {
+    return apiError(
+      500,
+      'INTERNAL_ERROR',
+      'Unexpected response while creating expense.'
+    );
+  }
+
+  return apiOk(envelope.body, {
+    status: envelope.status,
+    // Surface replays explicitly so clients and tests can distinguish cached retries.
+    headers: envelope.replayed ? { 'X-Idempotent-Replay': 'true' } : undefined,
+  });
+}
